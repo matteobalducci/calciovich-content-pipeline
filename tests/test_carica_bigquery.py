@@ -473,3 +473,40 @@ def test_main_writes_nothing_when_the_calendar_or_the_registries_are_missing(rep
     with pytest.raises(SystemExit) as exc:
         _run_main_with_fakes(monkeypatch, tmp_path)
     assert "Nessuna scrittura" in str(exc.value)
+
+
+def test_un_load_che_scade_viene_cancellato_e_l_errore_si_propaga():
+    """26/11/2026: un load abbandonato con WRITE_TRUNCATE puo' completarsi dopo la run seguente e rimettere dati vecchi."""
+    class Job:
+        job_id, location = "job-1", "EU"
+
+        def result(self, timeout=None):
+            assert timeout == cb.LOAD_TIMEOUT_S
+            raise TimeoutError("scaduto")
+
+    class Client:
+        def __init__(self):
+            self.cancellati = []
+
+        def create_table(self, *a, **k):
+            pass
+
+        def load_table_from_json(self, *a, **k):
+            return Job()
+
+        def cancel_job(self, job_id, location=None):
+            self.cancellati.append((job_id, location))
+
+    class BQ:
+        @staticmethod
+        def Table(*a, **k):
+            return object()
+
+        @staticmethod
+        def LoadJobConfig(**k):
+            return k
+
+    client = Client()
+    with pytest.raises(TimeoutError):
+        cb._write_table(client, BQ, "dim_date", [], [], "WRITE_TRUNCATE")
+    assert client.cancellati == [("job-1", "EU")]

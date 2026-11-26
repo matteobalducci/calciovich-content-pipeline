@@ -329,6 +329,11 @@ def _duplicate_engagement_keys(client):
     return r[0]["n"]
 
 
+# Tempo massimo per un load (26/11/2026): le tabelle sono di poche centinaia di righe; 9 load x 120 s restano sotto i
+# 1.800 s che aggiorna_youtube_stats.sh concede al passo, cosi' scade prima il load (e si cancella) del processo.
+LOAD_TIMEOUT_S = 120
+
+
 def _write_table(client, bigquery, table_name, rows, schema, write_disposition):
     """Crea la tabella se non esiste (schema esplicito, non inferito — un load con
     zero righe non deve lasciare la tabella senza schema) e carica le righe con la
@@ -340,7 +345,16 @@ def _write_table(client, bigquery, table_name, rows, schema, write_disposition):
     client.create_table(table, exists_ok=True)
     job_config = bigquery.LoadJobConfig(write_disposition=write_disposition, schema=schema)
     job = client.load_table_from_json(rows, table_id, job_config=job_config)
-    job.result()
+    try:
+        job.result(timeout=LOAD_TIMEOUT_S)
+    except Exception:
+        # Un load abbandonato puo' completarsi DOPO una run successiva e, con WRITE_TRUNCATE, rimettere dati vecchi:
+        # prima di arrendersi si chiede a BigQuery di cancellarlo (best effort), poi l'errore si propaga (fail-closed).
+        try:
+            client.cancel_job(job.job_id, location=getattr(job, "location", None))
+        except Exception:
+            pass
+        raise
 
 
 def main():
