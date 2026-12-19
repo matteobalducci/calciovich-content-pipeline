@@ -9,6 +9,8 @@ solo per sapere se oggi e' andato tutto bene.
 """
 import os, json, glob, plistlib, datetime, re, sqlite3
 
+import registry_readonly
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_PATH = os.path.join(HERE, "output", "ai-content-queue.json")
 IG_UPLOADS_PATH = os.path.join(HERE, "output", "instagram-uploads.json")
@@ -253,6 +255,7 @@ def _public_time(platform, key, updated_at, meta):
 
 
 def _publish_times(platform):
+    registry_readonly.prepara_wal(PUBLISH_DB)    # SQLite di Apple: senza -wal `mode=ro` non apre (17/12/2026)
     conn = sqlite3.connect(f"file:{PUBLISH_DB}?mode=ro", uri=True)
     try:
         rows = conn.execute(

@@ -262,3 +262,107 @@ def test_paths_with_uri_reserved_characters_open_the_right_database(tmp_path, fo
         assert "k" in rr.read_records_from_connection(conn, "youtube")
     finally:
         conn.close()
+
+
+# --- SQLite di Apple e `-wal` mancante (17/12/2026) ------------------------------------------------------------------
+# La raccolta per BigQuery e' rimasta ferma dall'11 al 17/12: il LaunchAgent usa /usr/bin/python3 (SQLite 3.43.2 di
+# Apple), che NON apre in `mode=ro` un DB WAL senza `-wal` (l'ultimo scrittore lo cancella chiudendo). La SQLite di
+# Anaconda, quella di pytest, apre lo stesso: i test in-process non vedono il guasto, quelli sotto girano anche con
+# l'interprete del LaunchAgent.
+import subprocess  # noqa: E402
+import textwrap  # noqa: E402
+
+APPLE_PY = "/usr/bin/python3"
+ENGINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+needs_apple_python = pytest.mark.skipif(not os.path.exists(APPLE_PY), reason="serve /usr/bin/python3 (macOS)")
+
+
+def _wal_db_without_sidecars(directory):
+    _populate(directory)                       # Registry chiude: -wal e -shm cancellati, il DB resta in WAL
+    db = directory / upload_registry.DB_NAME
+    for suffix in ("-wal", "-shm"):
+        p = directory / (upload_registry.DB_NAME + suffix)
+        if p.exists():
+            p.unlink()
+    return db
+
+
+def test_prepara_wal_creates_an_empty_wal_only_for_a_wal_database_without_one(tmp_path):
+    db = _wal_db_without_sidecars(tmp_path)
+    before = db.read_bytes()
+    rr.prepara_wal(str(db))
+    wal = tmp_path / (upload_registry.DB_NAME + "-wal")
+    assert wal.exists() and wal.stat().st_size == 0
+    assert db.read_bytes() == before            # il DB non si tocca
+
+
+def test_prepara_wal_never_touches_an_existing_wal(tmp_path):
+    db = _wal_db_without_sidecars(tmp_path)
+    wal = tmp_path / (upload_registry.DB_NAME + "-wal")
+    wal.write_bytes(b"x" * 10)
+    os.utime(wal, (1_000_000, 1_000_000))
+    rr.prepara_wal(str(db))
+    assert wal.read_bytes() == b"x" * 10 and wal.stat().st_mtime == 1_000_000
+
+
+@pytest.mark.parametrize("content", [b"", b"non sono un database" * 10, b"SQLite format 3\x00" + b"\x00" * 20])
+def test_prepara_wal_creates_nothing_for_missing_short_or_foreign_files(tmp_path, content):
+    db = tmp_path / upload_registry.DB_NAME
+    if content:
+        db.write_bytes(content)
+    rr.prepara_wal(str(db))
+    assert not (tmp_path / (upload_registry.DB_NAME + "-wal")).exists()
+
+
+def test_prepara_wal_creates_nothing_for_a_rollback_journal_database(tmp_path):
+    db = tmp_path / upload_registry.DB_NAME
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE t (x)")
+    conn.commit()
+    conn.close()
+    rr.prepara_wal(str(db))
+    assert not (tmp_path / (upload_registry.DB_NAME + "-wal")).exists()
+
+
+def _run_apple(code, *args, timeout=60):
+    return subprocess.run([APPLE_PY, "-c", textwrap.dedent(code), *args], cwd=ENGINE, capture_output=True,
+                          text=True, timeout=timeout)
+
+
+@needs_apple_python
+def test_apple_sqlite_reads_a_wal_registry_whose_sidecars_were_deleted(tmp_path):
+    _wal_db_without_sidecars(tmp_path)
+    out = _run_apple("""
+        import sys, registry_readonly as rr
+        print(sorted(rr.read_records(sys.argv[1])))
+    """, str(tmp_path / "youtube-uploads.json"))
+    assert out.returncode == 0, out.stderr
+    assert "short01.vert" in out.stdout
+
+
+@needs_apple_python
+def test_apple_sqlite_reader_survives_a_writer_that_keeps_opening_and_closing(tmp_path):
+    """Stress (obiezione di Codex): lo scrittore apre, scrive e CHIUDE in ciclo (ogni chiusura cancella -wal/-shm)
+    mentre il lettore di Apple legge: ogni lettura riesce e il numero di record non scende mai."""
+    _wal_db_without_sidecars(tmp_path)
+    writer = subprocess.Popen([sys.executable, "-c", textwrap.dedent("""
+        import sys, upload_registry
+        for i in range(150):
+            r = upload_registry.Registry(sys.argv[1])
+            r.confirm(f"k{i}", external_id=f"v{i}", videoId=f"v{i}")
+            r.close()
+    """), str(tmp_path / "youtube-uploads.json")], cwd=ENGINE)
+    out = _run_apple("""
+        import sys, time, registry_readonly as rr
+        rr.PAUSE = 0.01
+        seen = []
+        t0 = time.time()
+        while time.time() - t0 < 4:
+            seen.append(len(rr.read_records(sys.argv[1])))
+        assert seen == sorted(seen), seen
+        print(len(seen), seen[0], seen[-1])
+    """, str(tmp_path / "youtube-uploads.json"), timeout=90)
+    writer.wait(timeout=90)
+    assert writer.returncode == 0
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert int(out.stdout.split()[0]) > 10

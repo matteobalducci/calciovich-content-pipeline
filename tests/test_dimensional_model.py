@@ -505,3 +505,24 @@ def test_channel_snapshot_excludes_a_point_with_a_valid_date_but_no_views_or_vid
         {"date": "2026-10-14"}, {"date": "2026-10-13", "subs": 5, "views": 10},
         {"date": "2026-10-12", "subs": 5, "views": 10, "videos": 3}]}})
     assert [r["snapshot_date"] for r in rows] == ["2026-10-12"] and excluded == 2
+
+
+def test_gol_titolo_is_the_youtube_title_not_the_production_note():
+    """17/12/2026: per i gol `titolo` di app/data.json e' il `pillar` della coda, spesso una nota di produzione;
+    nel report va `titolo_yt`. Le altre categorie restano col loro `titolo`."""
+    gol = item(file="/output/ai-clips/gol53-x.tv.mp4", fonte="output/ai-content-queue.json#gol53-x",
+               categoria="Gol-AI", titolo="Terzo concetto della ricetta rea-video...")
+    gol["titolo_yt"] = "A bicycle kick from 35 metres — Impossible Goals #41"
+    altro = item(file="/output/short01-x.vert.mp4", titolo="Il pallone che tornava da solo")
+    altro["titolo_yt"] = "Il pallone che tornava da solo | Calciovich #Shorts"
+    rows, _ = dm.build_dim_content({"weeks": [{"items": [gol, altro]}]})
+    by_key = {r["content_key"]: r for r in rows}
+    assert by_key["gol53-x.tv"]["titolo"] == "A bicycle kick from 35 metres — Impossible Goals #41"
+    assert by_key["gol53-x.tv"]["categoria"] == "gol-ai"
+    assert by_key["short01-x.vert"]["titolo"] == "Il pallone che tornava da solo"
+
+
+def test_gol_without_titolo_yt_keeps_titolo():
+    gol = item(file="/output/ai-clips/gol9-x.tv.mp4", categoria="Gol-AI", titolo="Gol nove")
+    rows, _ = dm.build_dim_content({"weeks": [{"items": [gol]}]})
+    assert rows[0]["titolo"] == "Gol nove"

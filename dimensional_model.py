@@ -105,7 +105,12 @@ def build_dim_content(app_data):
             f = it.get("file")
             if not f:
                 continue
-            candidates.append((_content_key(f), f, it.get("fonte") or "", it.get("titolo")))
+            titolo = it.get("titolo")
+            if it.get("categoria") == "Gol-AI" and it.get("titolo_yt"):
+                # Per i gol `titolo` e' il `pillar` della coda, spesso una nota di produzione ("Retry di gol52...");
+                # nel report va il titolo pubblicato su YouTube (17/12/2026).
+                titolo = it["titolo_yt"]
+            candidates.append((_content_key(f), f, it.get("fonte") or "", titolo))
 
     by_key = {}
     dropped_dupes = 0

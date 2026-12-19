@@ -8,7 +8,8 @@ imposta WAL e, se la piattaforma non ha righe, REIMPORTA i JSON legacy (backup s
 (loader BigQuery, raccolte di metriche, dashboard) che lo usa solo per leggere puo' quindi creare il database con
 stato vecchio e trattarlo come vero (audit Codex del 14/10/2026). Qui l'apertura e' `mode=ro`: nessun DDL, nessun
 PRAGMA, nessun database creato, nessuna migrazione. In modalita' WAL SQLite puo' comunque lasciare i file ausiliari
-`-wal`/`-shm` anche a un lettore (meccanismo normale, non contengono stato nuovo).
+`-wal`/`-shm` anche a un lettore (meccanismo normale, non contengono stato nuovo); `prepara_wal` crea un `-wal`
+VUOTO se manca, perche' la SQLite di Apple non apre senza (vedi la funzione).
 
 CONTRATTO
   read_records(path) -> {key: record}, stessa forma di `Registry(path).data` (stessa piattaforma ricavata dal nome file).
@@ -57,6 +58,33 @@ def db_path(path):
     return os.path.join(os.path.dirname(os.path.abspath(path)) or ".", upload_registry.DB_NAME)
 
 
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+
+
+def prepara_wal(db):
+    """Crea un `<db>-wal` VUOTO se il DB e' in modalita' WAL e il file manca; altrimenti non fa nulla.
+
+    PERCHE' (17/12/2026): quando l'ultimo scrittore chiude, SQLite cancella `-wal` e `-shm`. La SQLite di Apple
+    (/usr/bin/python3, 3.43.2, quella del LaunchAgent delle statistiche) NON apre allora in `mode=ro` un DB WAL
+    («unable to open database file»): la raccolta per BigQuery e' rimasta ferma dall'11 al 17/12. La SQLite di
+    Anaconda (3.41.2, quella di pytest) il `-wal` lo crea da sola, per questo i test erano verdi. Con un `-wal`
+    vuoto presente anche la build di Apple apre in sola lettura e crea da sola il `-shm`.
+    Sicurezza: il DB non si apre in scrittura e non si tocca; `O_EXCL` non sovrascrive mai un `-wal` esistente
+    (scrittore attivo); un `-wal` vuoto e' uno stato valido per SQLite (zero frame). Si crea solo se l'intestazione
+    e' quella di un DB SQLite in WAL (magic + byte 18/19 = 2): su un file assente, corto o non SQLite nulla.
+    Ogni errore si ignora: decide l'apertura, con i suoi errori di sempre (fail-closed)."""
+    try:
+        with open(db, "rb") as fh:
+            head = fh.read(100)
+        if len(head) < 100 or head[:16] != _SQLITE_MAGIC or head[18] != 2 or head[19] != 2:
+            return
+        mode = os.stat(db).st_mode & 0o666
+        fd = os.open(db + "-wal", os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+    except OSError:                              # FileExistsError compreso: c'e' gia', non si tocca
+        return
+    os.close(fd)
+
+
 def _uri(db):
     """URI SQLite `mode=ro` con il percorso ESCAPATO: un `?`, un `#` o un `%xx` nel nome di una cartella non devono
     cambiare il file aperto (audit Codex 15/10/2026)."""
@@ -67,6 +95,7 @@ def _uri(db):
 def _read_once(db, platform):
     """Un tentativo: apertura -> verifica schema -> SELECT, con una connessione nuova chiusa in `finally`.
     Ritorna ('ok', records) | ('no_table', None). Solleva sqlite3.Error per l'esito da classificare fuori."""
+    prepara_wal(db)                              # a ogni tentativo: la sequenza intera si ritenta
     conn = sqlite3.connect(_uri(db), uri=True, timeout=5)
     try:
         conn.row_factory = sqlite3.Row
@@ -92,6 +121,7 @@ def open_readonly(path):
     last = None
     for attempt in range(ATTEMPTS):
         try:
+            prepara_wal(db)
             conn = sqlite3.connect(_uri(db), uri=True, timeout=5)
             conn.row_factory = sqlite3.Row
             return conn
