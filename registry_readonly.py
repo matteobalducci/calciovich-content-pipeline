@@ -92,6 +92,39 @@ def _uri(db):
     return f"file:{quote(os.path.abspath(db), safe='/')}?mode=ro"
 
 
+def _connetti_e_prova(db, timeout):
+    """Un tentativo: `prepara_wal` -> connect `mode=ro` -> query di prova; su errore chiude e rilancia.
+    La prova serve perche' SQLite apre davvero il file (e cerca il `-wal`) solo alla prima lettura: se uno scrittore
+    cancella il `-wal` fra `prepara_wal` e il connect (audit Codex 21/12/2026), l'errore esce qui, dentro il
+    tentativo, e non nella prima query del chiamante. Dopo la prova la connessione aperta impedisce allo scrittore
+    di cancellare di nuovo `-wal`/`-shm` (SQLite li toglie solo all'ultima chiusura)."""
+    prepara_wal(db)
+    conn = sqlite3.connect(_uri(db), uri=True, timeout=timeout)
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def connetti_ro(db, timeout=5, tentativi=None):
+    """Connessione `mode=ro` al file SQLite `db`, pronta anche con la SQLite di Apple: ritenta l'intera sequenza
+    (`prepara_wal` + connect + prova) sugli errori transitori ("unable to open", "disk i/o", "locked", "busy"),
+    poi rilancia l'ultimo `sqlite3.OperationalError`. Per i lettori che non usano i registri di upload (cruscotto,
+    spese): i registri passano da `read_records`/`open_readonly`, che classificano gli errori."""
+    tentativi = ATTEMPTS if tentativi is None else tentativi
+    for attempt in range(tentativi):
+        try:
+            return _connetti_e_prova(db, timeout)
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            retryable = any(t in msg for t in ("unable to open", "disk i/o", "locked", "busy"))
+            if not retryable or attempt == tentativi - 1:
+                raise
+            time.sleep(PAUSE)
+
+
 def _read_once(db, platform):
     """Un tentativo: apertura -> verifica schema -> SELECT, con una connessione nuova chiusa in `finally`.
     Ritorna ('ok', records) | ('no_table', None). Solleva sqlite3.Error per l'esito da classificare fuori."""
@@ -121,8 +154,7 @@ def open_readonly(path):
     last = None
     for attempt in range(ATTEMPTS):
         try:
-            prepara_wal(db)
-            conn = sqlite3.connect(_uri(db), uri=True, timeout=5)
+            conn = _connetti_e_prova(db, timeout=5)
             conn.row_factory = sqlite3.Row
             return conn
         except sqlite3.OperationalError as exc:

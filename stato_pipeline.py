@@ -255,8 +255,7 @@ def _public_time(platform, key, updated_at, meta):
 
 
 def _publish_times(platform):
-    registry_readonly.prepara_wal(PUBLISH_DB)    # SQLite di Apple: senza -wal `mode=ro` non apre (17/12/2026)
-    conn = sqlite3.connect(f"file:{PUBLISH_DB}?mode=ro", uri=True)
+    conn = registry_readonly.connetti_ro(PUBLISH_DB)   # SQLite di Apple: senza -wal `mode=ro` non apre (17/12/2026)
     try:
         rows = conn.execute(
             "SELECT key, updated_at, meta FROM uploads WHERE platform=? AND state='confirmed'",

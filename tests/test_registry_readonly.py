@@ -341,11 +341,13 @@ def test_apple_sqlite_reads_a_wal_registry_whose_sidecars_were_deleted(tmp_path)
 
 
 @needs_apple_python
-def test_apple_sqlite_reader_survives_a_writer_that_keeps_opening_and_closing(tmp_path):
+@pytest.mark.parametrize("writer_py", [sys.executable, APPLE_PY], ids=["scrittore-pytest", "scrittore-apple"])
+def test_apple_sqlite_reader_survives_a_writer_that_keeps_opening_and_closing(tmp_path, writer_py):
     """Stress (obiezione di Codex): lo scrittore apre, scrive e CHIUDE in ciclo (ogni chiusura cancella -wal/-shm)
-    mentre il lettore di Apple legge: ogni lettura riesce e il numero di record non scende mai."""
+    mentre il lettore di Apple legge: ogni lettura riesce e il numero di record non scende mai. Lo scrittore gira
+    con entrambe le SQLite (audit Codex 21/12: il publisher puo' essere l'una o l'altra)."""
     _wal_db_without_sidecars(tmp_path)
-    writer = subprocess.Popen([sys.executable, "-c", textwrap.dedent("""
+    writer = subprocess.Popen([writer_py, "-c", textwrap.dedent("""
         import sys, upload_registry
         for i in range(150):
             r = upload_registry.Registry(sys.argv[1])
@@ -366,3 +368,75 @@ def test_apple_sqlite_reader_survives_a_writer_that_keeps_opening_and_closing(tm
     assert writer.returncode == 0
     assert out.returncode == 0, out.stderr[-2000:]
     assert int(out.stdout.split()[0]) > 10
+
+
+# --- connetti_ro: prepara_wal + connect + prova, ritentati insieme (audit Codex 21/12/2026) -------------------------
+
+def test_connetti_ro_retries_the_whole_sequence_when_the_wal_vanishes_in_between(tmp_path, monkeypatch):
+    db = _wal_db_without_sidecars(tmp_path)
+    real = rr._connetti_e_prova
+    calls = []
+
+    def flaky(path, timeout):
+        calls.append(path)
+        if len(calls) == 1:                    # lo scrittore ha cancellato il -wal fra prepara e connect
+            raise sqlite3.OperationalError("unable to open database file")
+        return real(path, timeout)
+    monkeypatch.setattr(rr, "_connetti_e_prova", flaky)
+    conn = rr.connetti_ro(str(db))
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0] == 2
+    finally:
+        conn.close()
+    assert len(calls) == 2
+
+
+def test_connetti_ro_does_not_retry_a_permanent_error_and_reraises_it(tmp_path, monkeypatch):
+    calls = []
+
+    def boom(path, timeout):
+        calls.append(path)
+        raise sqlite3.OperationalError("qualcosa di inatteso")
+    monkeypatch.setattr(rr, "_connetti_e_prova", boom)
+    with pytest.raises(sqlite3.OperationalError):
+        rr.connetti_ro(str(tmp_path / "x.db"))
+    assert len(calls) == 1
+
+
+def test_connetti_ro_gives_up_after_the_attempts_with_the_last_error(tmp_path, monkeypatch):
+    calls = []
+
+    def always(path, timeout):
+        calls.append(path)
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(rr, "_connetti_e_prova", always)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        rr.connetti_ro(str(tmp_path / "x.db"), tentativi=3)
+    assert len(calls) == 3
+
+
+def test_the_probe_query_runs_inside_the_attempt_and_a_foreign_file_creates_nothing(tmp_path):
+    db = tmp_path / upload_registry.DB_NAME
+    db.write_bytes(b"non sono un database" * 10)
+    with pytest.raises(sqlite3.DatabaseError):
+        rr._connetti_e_prova(str(db), timeout=1)
+    assert _files(tmp_path) == [upload_registry.DB_NAME]
+
+
+def test_open_readonly_on_a_foreign_file_is_a_read_error(tmp_path):
+    (tmp_path / upload_registry.DB_NAME).write_bytes(b"non sono un database" * 10)
+    with pytest.raises(rr.RegistryReadError):
+        rr.open_readonly(str(tmp_path / "youtube-uploads.json"))
+
+
+@needs_apple_python
+def test_apple_sqlite_connetti_ro_opens_a_wal_database_without_sidecars(tmp_path):
+    _wal_db_without_sidecars(tmp_path)
+    out = _run_apple("""
+        import sys, registry_readonly as rr
+        conn = rr.connetti_ro(sys.argv[1])
+        print(conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0])
+        conn.close()
+    """, str(tmp_path / upload_registry.DB_NAME))
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "2"
