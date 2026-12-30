@@ -6,6 +6,8 @@ import subprocess
 
 import pytest
 
+from nativo import nativo
+
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = "/usr/bin/python3"
 pytestmark = pytest.mark.skipif(not os.path.exists(PY), reason="needs /usr/bin/python3")
@@ -21,7 +23,7 @@ def build(tmp_path, failing=()):
 
 
 def run(tmp_path):
-    r = subprocess.run(["/bin/bash", str(tmp_path / "w.sh")], capture_output=True, text=True)
+    r = subprocess.run(nativo(["/bin/bash", str(tmp_path / "w.sh")]), capture_output=True, text=True)
     calls = (tmp_path / "calls.log").read_text().split() if (tmp_path / "calls.log").exists() else []
     return r.returncode, calls
 
@@ -44,7 +46,7 @@ def test_a_hung_step_is_killed_and_the_others_still_run(tmp_path):
     (tmp_path / "raccogli_metriche_video.py").write_text(
         "import time\nopen('calls.log', 'a').write('raccogli_metriche_video\\n')\ntime.sleep(60)\n")
     env = dict(os.environ, STATS_LIMITE_PASSO="2")
-    r = subprocess.run(["/bin/bash", str(tmp_path / "w.sh")], capture_output=True, text=True, env=env, timeout=40)
+    r = subprocess.run(nativo(["/bin/bash", str(tmp_path / "w.sh")]), capture_output=True, text=True, env=env, timeout=40)
     calls = (tmp_path / "calls.log").read_text().split()
     assert r.returncode == 1
     assert calls == STEPS
